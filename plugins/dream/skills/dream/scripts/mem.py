@@ -101,24 +101,73 @@ def overview(args: argparse.Namespace) -> None:
         print(f"{f.stat().st_size:7}  {f.parent.parent.name}/{f.stem}")
 
 
-def prompts(args: argparse.Namespace) -> None:
-    since = dt.datetime.fromisoformat(args.since) if args.since else last_run()
-    extra = [w for w in ANGRY_WORDS.read_text().split("\n") if w.strip()] if ANGRY_WORDS.exists() else []
-    angry = re.compile(rf"\b({'|'.join([ANGRY, *extra])})\b", re.I)
+def message_text(entry: dict) -> str:
+    """The text a person typed, or an empty string for tool results, notifications and other generated entries."""
+    if entry.get("type") == "attachment":
+        source = entry.get("attachment") or {}
+        content = source.get("prompt")
+    else:
+        source = entry
+        content = (entry.get("message") or {}).get("content")
+    if entry.get("isMeta") or entry.get("isSidechain") or (source.get("origin") or {}).get("kind") != "human":
+        return ""
+    if isinstance(content, list):
+        content = " ".join(part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text")
+    if not isinstance(content, str):
+        return ""
+    if command := re.search(r"<command-name>(.*?)</command-name>", content):
+        arguments = re.search(r"<command-args>(.*?)</command-args>", content, re.S)
+        return f"{command[1]} {arguments[1] if arguments else ''}"
+    # Pasted text is not the user's own words
+    content = re.sub(r"<pasted_content\b.*?</pasted_content\b[^>]*>", " [pasted text] ", content, flags=re.S)
+    return re.sub(r"<(system-reminder|browser_instruction)\b.*?</\1>", " ", content, flags=re.S)
+
+
+def typed_messages(needle: str, since: dt.datetime) -> list[tuple[dt.datetime, str, str]]:
+    found = []
     history = CLAUDE / "history.jsonl"
-    if not history.exists():
-        print("no chat history on this machine")
-        return
-    for line in history.read_text(errors="replace").splitlines():
+    for line in history.read_text(errors="replace").splitlines() if history.exists() else []:
         try:
             entry = json.loads(line)
             when = dt.datetime.fromtimestamp(entry["timestamp"] / 1000)
         except (ValueError, KeyError, TypeError):
             continue
         # Memory folder names replace every non-alphanumeric character of the path with "-"
-        project = re.sub(r"[^A-Za-z0-9]", "-", entry.get("project") or "")
-        text = " ".join((entry.get("display") or "").split())
-        if when >= since and args.filter.lower() in project.lower() and text and (not args.angry or angry.search(text)):
+        found.append((when, re.sub(r"[^A-Za-z0-9]", "-", entry.get("project") or ""), entry.get("display") or ""))
+    # history.jsonl only has what was typed in the terminal; the desktop app and the IDE extensions are only in the transcripts
+    for transcript in PROJECTS.glob("*/*.jsonl"):
+        project = transcript.parent.name
+        if needle.lower() not in project.lower() or transcript.stat().st_mtime < since.timestamp():
+            continue
+        with transcript.open(errors="replace") as lines:
+            for line in lines:
+                if '"human"' not in line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                    when = dt.datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00")).astimezone().replace(tzinfo=None)
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue
+                found.append((when, project, message_text(entry)))
+    messages, seen = [], {}
+    for when, project, raw in sorted(found):
+        text = " ".join(raw.split())
+        key = (project, text[:200])
+        if not text or when < since or needle.lower() not in project.lower():
+            continue
+        # The same message can be in both sources, and again in a resumed or forked session
+        if key not in seen or when - seen[key] > dt.timedelta(minutes=30):
+            messages.append((when, project, text))
+        seen[key] = when
+    return messages
+
+
+def prompts(args: argparse.Namespace) -> None:
+    since = dt.datetime.fromisoformat(args.since) if args.since else last_run()
+    extra = [w for w in ANGRY_WORDS.read_text().split("\n") if w.strip()] if ANGRY_WORDS.exists() else []
+    angry = re.compile(rf"\b({'|'.join([ANGRY, *extra])})\b", re.I)
+    for when, project, text in typed_messages(args.filter, since):
+        if not args.angry or angry.search(text):
             print(f"{when:%m-%d %H:%M} [{project_label(project)}] {text[:400]}")
 
 
