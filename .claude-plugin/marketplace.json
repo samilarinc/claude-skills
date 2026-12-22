@@ -1,0 +1,16 @@
+{
+  "name": "samilarinc",
+  "owner": {
+    "name": "samilarinc"
+  },
+  "metadata": {
+    "description": "Skills and plugins for Claude Code"
+  },
+  "plugins": [
+    {
+      "name": "dream",
+      "source": "./plugins/dream",
+      "description": "Cleans up Claude Code's memory notes: verifies them, finds contradictions between projects, removes finished work and saves rules you keep repeating"
+    }
+  ]
+}

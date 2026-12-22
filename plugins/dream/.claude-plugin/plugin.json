@@ -1,0 +1,10 @@
+{
+  "name": "dream",
+  "version": "0.1.0",
+  "description": "Cleans up Claude Code's memory notes: checks them against your chat history and repos, finds contradictions and duplicates between projects, removes finished work and writes down rules you keep repeating.",
+  "author": {
+    "name": "samilarinc"
+  },
+  "license": "MIT",
+  "keywords": ["memory", "notes", "cleanup", "claude-md"]
+}
