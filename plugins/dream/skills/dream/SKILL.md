@@ -11,7 +11,7 @@ Arguments: `$ARGUMENTS`, any combination:
 
 | Argument | Meaning |
 |---|---|
-| (none) | everything that changed since the last run, plus every note those changes touch |
+| (none) | everything that changed since the last run, every note those changes touch, and the 20 notes that waited longest for a check |
 | `full` | every note |
 | `plan` or `dryrun` | same review, but change nothing: end with the list of proposed changes and ask. No backup, no `done` |
 | `docs` | also the `CLAUDE.md` / `AGENTS.md` files (step 6) |
@@ -32,6 +32,14 @@ Helper: `python3 ${CLAUDE_SKILL_DIR}/scripts/mem.py <command> [filter]`
 | `mentions <regex>` | every line in all memories and the global `CLAUDE.md` that mentions something |
 | `check [filter]` | notes missing from the index, dead index lines, dead `[[links]]`, bad frontmatter |
 | `secrets [filter]` | places that look like credentials, without printing values |
+| `chats [filter] [--grep REGEX] [--since YYYY-MM-DD]` | without `--grep`: the last answers of every session since the last run; with it: every message, the user's and Claude's, that matches |
+| `due [filter] [--days 30] [--limit 40]` | notes never checked, changed since their check, or checked too long ago; oldest first |
+| `reviewed <project/note>... [--verdict true\|corrected\|"not verified"]` | records that these notes were checked today |
+| `read <project/note>...` | prints notes and remembers the version you saw |
+| `put <project/note>` | writes the note from stdin; refuses if it changed since `read`. `MEMORY.md` works too: `Documents-MyApp/MEMORY` |
+| `drop <project/note>...` | deletes notes, same protection |
+| `diff [filter] [--full] [--backup FOLDER]` | what changed since the newest backup |
+| `restore <project/note> [--backup FOLDER]` | brings one note back from a backup (`read` it first if it still exists) |
 | `done` | stores the time of this run |
 
 The scripts only point at candidates. A hit is a place to read, not a finding.
@@ -40,11 +48,13 @@ The scripts only point at candidates. A hit is a place to read, not a finding.
 
 1. Read `~/.claude/dream/decisions.md`, if it exists: what the user already decided. Don't propose it again.
 2. Run `backup` (not in plan mode).
-3. Run `changed`, `overview`, `check`, `stale`, `cross`, and `prompts`, in parallel.
+3. Run `changed`, `overview`, `check`, `stale`, `cross`, `due`, `prompts` and `chats`, in parallel. `chats` shows what the sessions ended with: releases, merges, vehicle state and open points that never reached a note.
 
 ## 2. Judge each note, with evidence
 
-Read every note in scope and give it one verdict:
+Scope without `full` is the changed notes, the notes they touch, and the first 20 of `due`, so that notes nobody edits get checked too.
+
+Read every note in scope with `read` and give it one verdict:
 
 | Verdict | Evidence needed | Action |
 |---|---|---|
@@ -55,7 +65,8 @@ Read every note in scope and give it one verdict:
 
 - Evidence is a commit, a file on the remote's default branch after `git fetch` (not the local checkout), or a quote with its date. Without evidence it is "not verified", never a guess.
 - The user's own later words beat any note. "Close it", "all tested" or "don't remind me" (in any language) closes a topic for good.
-- The full transcripts are `~/.claude/projects/<folder>/*.jsonl`: search them for a specific question, don't read them whole.
+- For a specific question search the transcripts with `chats --grep`, don't read them whole. What Claude said in a chat is a lead, not evidence: confirm it in git or in the user's words.
+- Record every checked note with `reviewed`, with `--verdict "not verified"` where that is the case. Do it after writing, since a later edit makes the note due again. Never mark a note you did not read.
 - More than about 100 notes: split the reading over at most 4 read-only subagents (`model: "sonnet"`), one per group of projects, and ask them for verdicts with evidence. Check the important ones yourself before writing. Their reports are not user approval.
 
 ## 3. Cross-check projects
@@ -75,12 +86,12 @@ Read every note in scope and give it one verdict:
 - Keep decisions with their reason, non-obvious facts (addresses, quirks, order of steps) and still open points.
 - Remove credentials. Point to where they are stored instead.
 - Absolute dates. Index lines: one per note, up to about 150 characters, no status text.
-- Re-read a file right before writing it: other sessions edit memories too. Leave a note alone when a running session is working on its topic.
+- Write and delete only with `put` and `drop`, also for `MEMORY.md`: other sessions edit memories too. Read several notes in one `read` call, not in parallel calls. Subagents read with `cat`, and you `read` a note yourself before writing it. On `REFUSED`, run `read` again and redo the edit on the new text. Leave a note alone when a running session is working on its topic.
 - A script that edits many notes must not leave empty "Related:" or "()" behind.
 
 Before deleting a note that holds a safety rule, vehicle or server facts, or a decision with its reason, ask yourself what a future session would get wrong without it. If there is an answer, keep that part.
 
-Then run `check` and `secrets` again until both are clean.
+Then run `check` and `secrets` again until both are clean, and read `diff --full` once: every deleted line must be there on purpose.
 
 ## 5. Global rules
 
@@ -105,4 +116,4 @@ Run `done`, unless this was a plan or a run limited to one project.
 
 ## Report
 
-In the user's language, short: counts and size before and after, the notable corrections, what could not be verified, things that need the user's attention (uncommitted or unpushed work, open questions), and where the backup is (it still holds any credential that was removed). A question for the user goes last, in its own paragraph.
+In the user's language, short: counts and size before and after, the new, changed and deleted notes from `diff` (and that `restore` brings one back), how many notes are still due, the notable corrections, what could not be verified, things that need the user's attention (uncommitted or unpushed work, open questions), and where the backup is (it still holds any credential that was removed). A question for the user goes last, in its own paragraph.

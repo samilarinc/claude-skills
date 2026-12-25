@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 import argparse
 import datetime as dt
+import difflib
+import hashlib
 import json
 import math
+import os
 import re
 import shutil
+import sys
 import tarfile
 from collections import Counter, defaultdict
 from itertools import combinations
@@ -16,6 +20,9 @@ BACKUPS = CLAUDE / "backups"
 STATE = CLAUDE / "dream"
 LAST_RUN = STATE / "last-run"
 ANGRY_WORDS = STATE / "angry-words.txt"
+REVIEWED = STATE / "reviewed.json"
+# Per session, so that a read in another session does not count as ours
+SEEN = STATE / f"seen-{os.environ.get('CLAUDE_CODE_SESSION_ID', 'none')[:8]}.json"
 HOME_PREFIX = re.sub(r"[^A-Za-z0-9]", "-", str(Path.home()))
 SECRET = re.compile(
     r"glpat-|gh[pousr]_\w{20}|AKIA[0-9A-Z]{12}|BEGIN [A-Z ]*PRIVATE KEY|://[^/\s:@]+:[^/\s@]+@"
@@ -270,16 +277,207 @@ def changed(args: argparse.Namespace) -> None:
 def done(_: argparse.Namespace) -> None:
     STATE.mkdir(parents=True, exist_ok=True)
     LAST_RUN.write_text(dt.datetime.now().isoformat(timespec="seconds"))
+    SEEN.unlink(missing_ok=True)
     print("last run saved:", LAST_RUN.read_text())
+
+
+def load(file: Path) -> dict[str, dict[str, str]]:
+    return json.loads(file.read_text()) if file.exists() else {}
+
+
+def write_atomic(file: Path, text: str) -> None:
+    file.parent.mkdir(parents=True, exist_ok=True)
+    temporary = file.with_name(f".{file.name}.{os.getpid()}")
+    temporary.write_text(text)
+    temporary.replace(file)
+
+
+def save(file: Path, data: dict[str, dict[str, str]]) -> None:
+    write_atomic(file, json.dumps(data, indent=1, sort_keys=True, ensure_ascii=False))
+
+
+def digest(f: Path) -> str:
+    return hashlib.sha256(f.read_bytes()).hexdigest() if f.exists() else ""
+
+
+def note_path(name: str) -> Path:
+    project, _, stem = name.removesuffix(".md").rpartition("/")
+    folders = [d for d in PROJECTS.glob("*") if d.is_dir() and project_label(d.name) == project]
+    if len(folders) != 1 or not re.fullmatch(r"[\w.-]+", stem):
+        sys.exit(f"unknown note: {name} (use the names that the other commands print, e.g. Documents-MyApp/some-note)")
+    return folders[0] / "memory" / f"{stem}.md"
+
+
+def remember(f: Path) -> None:
+    seen = load(SEEN)
+    seen[label(f)] = {"sha": digest(f)}
+    save(SEEN, seen)
+
+
+def require_unchanged(f: Path) -> None:
+    """Other sessions edit memories too: only the version that was read last may be replaced."""
+    known = load(SEEN).get(label(f), {}).get("sha", "")
+    if digest(f) != known:
+        sys.exit(f"REFUSED {label(f)}: {'changed since it was read' if known else 'it exists but was not read'}; run read again and redo the edit")
+
+
+def read(args: argparse.Namespace) -> None:
+    for name in args.notes:
+        f = note_path(name)
+        print(f"######## {label(f)}")
+        print(f.read_text() if f.exists() else "(no such note)")
+        remember(f)
+
+
+def put(args: argparse.Namespace) -> None:
+    f, text = note_path(args.note), sys.stdin.read()
+    if not text.strip():
+        sys.exit("empty input, nothing written")
+    require_unchanged(f)
+    write_atomic(f, text.rstrip("\n") + "\n")
+    remember(f)
+    print("written:", label(f))
+
+
+def drop(args: argparse.Namespace) -> None:
+    for name in args.notes:
+        f = note_path(name)
+        if not f.exists():
+            sys.exit(f"no such note: {name}")
+        require_unchanged(f)
+        f.unlink()
+        remember(f)
+        print("deleted:", label(f))
+
+
+def backup_notes(wanted: str | None) -> tuple[Path, dict[Path, str]]:
+    candidates = [Path(wanted).expanduser()] if wanted else sorted(BACKUPS.glob("dream-*"))
+    archives = [d / "memory.tgz" for d in candidates if (d / "memory.tgz").exists()]
+    if not archives:
+        sys.exit("no backup found")
+    with tarfile.open(archives[-1]) as tar:
+        files = {PROJECTS / m.name: tar.extractfile(m).read().decode() for m in tar.getmembers() if m.isfile() and m.name.endswith(".md")}
+    return archives[-1].parent, files
+
+
+def diff(args: argparse.Namespace) -> None:
+    source, old = backup_notes(args.backup)
+    now = {f: f.read_text() for folder in memory_dirs("") for f in folder.glob("*.md")}
+    print("compared with", source)
+    for f in sorted(old.keys() | now.keys()):
+        before, after = old.get(f), now.get(f)
+        if before == after or args.filter.lower() not in label(f).lower():
+            continue
+        lines = list(difflib.unified_diff((before or "").splitlines(), (after or "").splitlines(), lineterm="", n=0))[2:]
+        added, removed = (sum(line.startswith(sign) for line in lines) for sign in "+-")
+        kind = "new" if before is None else "deleted" if after is None else "changed"
+        print(f"{kind:8} +{added} -{removed}  {label(f)}")
+        if args.full:
+            print("\n".join(line for line in lines if not line.startswith("@@")) + "\n")
+
+
+def restore(args: argparse.Namespace) -> None:
+    source, old = backup_notes(args.backup)
+    f = note_path(args.note)
+    if f not in old:
+        sys.exit(f"{label(f)} is not in {source}")
+    require_unchanged(f)
+    write_atomic(f, old[f])
+    remember(f)
+    print(f"restored: {label(f)} from {source}; check its MEMORY.md line too")
+
+
+def reviewed(args: argparse.Namespace) -> None:
+    ledger = load(REVIEWED)
+    for name in args.notes:
+        f = note_path(name)
+        if not f.exists():
+            sys.exit(f"no such note: {name}")
+        ledger[label(f)] = {"date": f"{dt.date.today()}", "sha": digest(f), "verdict": args.verdict}
+    existing = {label(f) for f in all_notes("")}
+    save(REVIEWED, {name: entry for name, entry in ledger.items() if name in existing})
+    print(f"{len(args.notes)} notes marked: {args.verdict}")
+
+
+def due(args: argparse.Namespace) -> None:
+    ledger, rows = load(REVIEWED), []
+    limit = f"{dt.date.today() - dt.timedelta(days=args.days)}"
+    for f in all_notes(args.filter):
+        entry = ledger.get(label(f))
+        if not entry:
+            rows.append(("", "never", label(f)))
+        elif entry["sha"] != digest(f):
+            rows.append((entry["date"], "changed since", label(f)))
+        elif entry["date"] <= limit:
+            rows.append((entry["date"], entry["verdict"], label(f)))
+    for date, reason, name in sorted(rows)[: args.limit]:
+        print(f"{date or '-':10}  {reason:13}  {name}")
+    print(f"{len(rows)} notes due, showing at most {args.limit}")
+
+
+def chat_texts(transcript: Path, since: dt.datetime) -> list[tuple[dt.datetime, str, str]]:
+    found = []
+    with transcript.open(errors="replace") as lines:
+        for line in lines:
+            if '"assistant"' not in line and '"human"' not in line:
+                continue
+            try:
+                entry = json.loads(line)
+                when = dt.datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00")).astimezone().replace(tzinfo=None)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+            if when < since or entry.get("isSidechain"):
+                continue
+            if entry.get("type") == "assistant":
+                parts = (entry.get("message") or {}).get("content")
+                text = " ".join(p.get("text", "") for p in parts if isinstance(p, dict) and p.get("type") == "text") if isinstance(parts, list) else ""
+                who = "claude"
+            else:
+                text, who = message_text(entry), "user"
+            if text.strip():
+                found.append((when, who, text))
+    return found
+
+
+def chats(args: argparse.Namespace) -> None:
+    since = dt.datetime.fromisoformat(args.since) if args.since else last_run()
+    pattern = re.compile(args.grep, re.I) if args.grep else None
+    current = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    hits, printed = [], set()
+    for transcript in sorted(PROJECTS.glob("*/*.jsonl"), key=lambda f: f.stat().st_mtime):
+        project = project_label(transcript.parent.name)
+        if args.filter.lower() not in project.lower() or transcript.stat().st_mtime < since.timestamp() or transcript.stem == current:
+            continue
+        texts = chat_texts(transcript, since)
+        if pattern:
+            for when, who, text in texts:
+                if hit := pattern.search(text):
+                    around = " ".join(text[max(0, hit.start() - 250) : hit.end() + 350].split())
+                    # A resumed or forked session repeats the messages of the first one
+                    if (when, around) not in printed:
+                        printed.add((when, around))
+                        hits.append((when, f"[{project} {transcript.stem[:8]}] {who}: {around}"))
+        elif answers := [(when, text) for when, who, text in texts if who == "claude"][-args.last :]:
+            print(f"===== {project} {transcript.stem[:8]}")
+            for when, text in answers:
+                print(f"{when:%m-%d %H:%M} {text[:1200]}\n")
+    for when, text in sorted(hits)[-args.limit :]:
+        print(f"{when:%m-%d %H:%M} {text}\n")
+    if pattern:
+        print(f"{len(hits)} hits, showing the newest {min(len(hits), args.limit)}")
 
 
 parser = argparse.ArgumentParser()
 commands = parser.add_subparsers(dest="command", required=True)
-for function in (backup, changed, overview, prompts, cross, stale, mentions, check, secrets, done):
+for function in (backup, changed, overview, prompts, chats, cross, stale, due, reviewed, mentions, read, put, drop, diff, restore, check, secrets, done):
     command = commands.add_parser(function.__name__)
     command.set_defaults(run=function)
     if function is mentions:
         command.add_argument("filter", metavar="regex")
+    elif function in (read, drop, reviewed):
+        command.add_argument("notes", nargs="+", metavar="project/note")
+    elif function in (put, restore):
+        command.add_argument("note", metavar="project/note")
     elif function not in (backup, done):
         command.add_argument("filter", nargs="?", default="")
     if function is prompts:
@@ -287,5 +485,19 @@ for function in (backup, changed, overview, prompts, cross, stale, mentions, che
         command.add_argument("--angry", action="store_true")
     if function is cross:
         command.add_argument("--limit", type=int, default=40)
+    if function is chats:
+        command.add_argument("--grep", metavar="REGEX")
+        command.add_argument("--since")
+        command.add_argument("--last", type=int, default=2)
+        command.add_argument("--limit", type=int, default=15)
+    if function is due:
+        command.add_argument("--days", type=int, default=30)
+        command.add_argument("--limit", type=int, default=40)
+    if function is reviewed:
+        command.add_argument("--verdict", choices=("true", "corrected", "not verified"), default="true")
+    if function in (diff, restore):
+        command.add_argument("--backup", metavar="FOLDER")
+    if function is diff:
+        command.add_argument("--full", action="store_true")
 arguments = parser.parse_args()
 arguments.run(arguments)
